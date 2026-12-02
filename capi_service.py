@@ -132,10 +132,15 @@ def health():
 
 @app.post("/event")
 def event():
-    if SERVICE_KEY and request.headers.get("X-Service-Key") != SERVICE_KEY:
+    # Bitrix-роботы часто шлют форму (а не JSON) и не умеют свои заголовки,
+    # поэтому ключ принимаем в заголовке X-Service-Key ИЛИ в параметре ?key=
+    given = request.headers.get("X-Service-Key") or request.args.get("key", "")
+    if SERVICE_KEY and given != SERVICE_KEY:
         return jsonify(error="forbidden"), 403
 
-    body = request.get_json(force=True, silent=True) or {}
+    body = request.get_json(force=True, silent=True)
+    if not isinstance(body, dict):
+        body = {**request.form.to_dict(), **request.args.to_dict()}
     event_name = body.get("event_name")
     entity_id = str(body.get("entity_id", "")).strip()
     ctwa_clid = (body.get("ctwa_clid") or "").strip() or None
