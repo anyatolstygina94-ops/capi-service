@@ -14,6 +14,8 @@ DRY_RUN=1 (по умолчанию): ничего в Meta не отправля�
     API_VERSION=v22.0     проверить актуальную версию в документации Meta
     TEST_EVENT_CODE=...   код из Events Manager -> Test Events (только для теста)
     ROUTES=...            JSON: какой номер клиники -> какой WABA и dataset (см. ниже)
+                          необязательное поле token_env в маршруте: имя переменной с отдельным токеном
+                          (например "token_env": "META_TOKEN_776"); без него берётся META_TOKEN
 
 Пример ROUTES (ключ = номер клиники, на который пишут пациенты, только цифры):
     {"77018682876": {"waba_id": "5044558199204070", "dataset_id": "<ID>", "page_id": "109113175418807"},
@@ -94,6 +96,13 @@ def pick_route(business_phone: str):
     raise ValueError("нужен business_phone: в ROUTES несколько номеров")
 
 
+def route_token(route) -> str:
+    """Токен маршрута: если в ROUTES указан token_env (имя переменной окружения), берём его,
+    иначе общий META_TOKEN. Нужно, когда номера лежат в разных бизнес-портфолио."""
+    name = route.get("token_env")
+    return os.getenv(name, "") if name else META_TOKEN
+
+
 def already_sent(event_id: str) -> bool:
     return db.execute("SELECT 1 FROM sent WHERE event_id=? AND mode=?", (event_id, MODE)).fetchone() is not None
 
@@ -168,7 +177,10 @@ def event():
         return jsonify(status="dry_run", would_send_to=f"{API_VERSION}/{route['dataset_id']}/events", would_send=payload)
 
     url = f"https://graph.facebook.com/{API_VERSION}/{route['dataset_id']}/events"
-    r = requests.post(url, params={"access_token": META_TOKEN}, json=payload, timeout=20)
+    token = route_token(route)
+    if not token:
+        return jsonify(error="нет токена для этого маршрута (META_TOKEN или token_env)"), 500
+    r = requests.post(url, params={"access_token": token}, json=payload, timeout=20)
     if r.ok:
         mark_sent(event_id)  # помечаем только после успешной отправки
         return jsonify(status="sent", meta_response=r.json())
