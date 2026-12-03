@@ -13,6 +13,7 @@ DRY_RUN=1 (по умолчанию): ничего в Meta не отправля�
     SERVICE_KEY=...       общий секрет, Bitrix шлёт его в заголовке X-Service-Key
     API_VERSION=v22.0     проверить актуальную версию в документации Meta
     TEST_EVENT_CODE=...   код из Events Manager -> Test Events (только для теста)
+    BITRIX_WEBHOOK=...    входящий вебхук Bitrix (право CRM на чтение), если робот шлёт только document_id
     ROUTES=...            JSON: какой номер клиники -> какой WABA и dataset (см. ниже)
                           необязательное поле token_env в маршруте: имя переменной с отдельным токеном
                           (например "token_env": "META_TOKEN_776"); без него берётся META_TOKEN
@@ -26,6 +27,8 @@ DRY_RUN=1 (по умолчанию): ничего в Meta не отправля�
     entity_id      id лида или сделки                                (обязательно)
     phone          телефон пациента, любой формат                    (обязательно, если нет ctwa_clid)
     business_phone номер клиники, на который писал пациент           (обязателен, если в ROUTES больше одного номера)
+    Либо родной запрос робота Bitrix: document_id[2]=LEAD_123 (телефон сервис берёт из Bitrix
+    через BITRIX_WEBHOOK; event_name и business_phone задаются в адресе робота).
     ctwa_clid      идентификатор клика, если когда-нибудь появится   (необязательно)
     event_time     unix-время в секундах                             (необязательно)
 Номера телефонов не сохраняются и не пишутся в логи.
@@ -48,6 +51,10 @@ SERVICE_KEY = os.getenv("SERVICE_KEY", "")
 API_VERSION = os.getenv("API_VERSION", "v22.0")
 TEST_EVENT_CODE = os.getenv("TEST_EVENT_CODE", "")
 ROUTES = json.loads(os.getenv("ROUTES", "{}"))
+
+# Входящий вебхук Bitrix (Разработчикам -> Другое -> Входящий вебхук, право CRM на чтение).
+# Нужен, когда робот шлёт только document_id без телефона. Вид: https://портал.bitrix24.ru/rest/<user>/<код>/
+BITRIX_WEBHOOK = os.getenv("BITRIX_WEBHOOK", "")
 
 ALLOWED_EVENTS = {"LeadSubmitted", "QualifiedLead", "Purchase"}
 
@@ -103,6 +110,42 @@ def route_token(route) -> str:
     return os.getenv(name, "") if name else META_TOKEN
 
 
+def bitrix_entity(body):
+    """Родной формат робота Bitrix: document_id[2] = LEAD_123 или DEAL_123."""
+    raw = body.get("document_id[2]")
+    if raw is None:
+        doc = body.get("document_id")
+        if isinstance(doc, list) and doc:
+            raw = doc[-1]
+        elif isinstance(doc, str):
+            raw = doc
+    m = re.match(r"^(LEAD|DEAL)_(\d+)$", str(raw or "").strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+def bitrix_call(method, **params):
+    base = BITRIX_WEBHOOK.rstrip("/")
+    r = requests.get(f"{base}/{method}.json", params=params, timeout=15)
+    r.raise_for_status()
+    return r.json().get("result") or {}
+
+
+def fetch_bitrix_phone(kind, entity_id):
+    """Телефон из карточки лида; для сделки берём телефон привязанного контакта."""
+    if not BITRIX_WEBHOOK:
+        raise ValueError("BITRIX_WEBHOOK не задан, а телефон в запросе не пришёл")
+    if kind == "LEAD":
+        item = bitrix_call("crm.lead.get", id=entity_id)
+    else:
+        item = bitrix_call("crm.deal.get", id=entity_id)
+        if item.get("CONTACT_ID"):
+            item = bitrix_call("crm.contact.get", id=item["CONTACT_ID"])
+    phones = item.get("PHONE") or []
+    if not phones:
+        raise ValueError("в карточке нет телефона")
+    return phones[0].get("VALUE", "")
+
+
 def already_sent(event_id: str) -> bool:
     return db.execute("SELECT 1 FROM sent WHERE event_id=? AND mode=?", (event_id, MODE)).fetchone() is not None
 
@@ -154,20 +197,33 @@ def event():
     entity_id = str(body.get("entity_id", "")).strip()
     ctwa_clid = (body.get("ctwa_clid") or "").strip() or None
 
+    # Родной запрос робота Bitrix: только document_id (+auth). Событие и номер клиники
+    # задаются в адресе робота (?event_name=...&business_phone=...), телефон берём из Bitrix.
+    bx = None if entity_id else bitrix_entity(body)
+    if bx:
+        entity_id = f"{bx[0]}_{bx[1]}"
+
     if event_name not in ALLOWED_EVENTS:
         return jsonify(error=f"event_name должен быть из {sorted(ALLOWED_EVENTS)}"), 400
     if not entity_id:
-        return jsonify(error="нужен entity_id (id лида или сделки)"), 400
-
-    try:
-        route = pick_route(body.get("business_phone", ""))
-        phone_hash = None if ctwa_clid else hash_phone(body.get("phone", ""))
-    except ValueError as e:
-        return jsonify(error=str(e)), 400
+        return jsonify(error="нужен entity_id (id лида или сделки) или document_id от робота Bitrix"), 400
 
     event_id = f"{entity_id}_{event_name}"
     if already_sent(event_id):
         return jsonify(status="skipped_duplicate", event_id=event_id)
+
+    try:
+        route = pick_route(body.get("business_phone", ""))
+        phone_hash = None
+        if not ctwa_clid:
+            phone = body.get("phone", "")
+            if not phone and bx:
+                phone = fetch_bitrix_phone(*bx)
+            phone_hash = hash_phone(phone)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    except requests.RequestException:
+        return jsonify(error="не удалось получить карточку из Bitrix"), 502
 
     event_time = int(body.get("event_time") or time.time())
     payload = build_payload(event_name, event_id, route, event_time, phone_hash, ctwa_clid)
