@@ -14,6 +14,12 @@ DRY_RUN=1 (по умолчанию): ничего в Meta не отправля�
     API_VERSION=v22.0     проверить актуальную версию в документации Meta
     TEST_EVENT_CODE=...   код из Events Manager -> Test Events (только для теста)
     BITRIX_WEBHOOK=...    входящий вебхук Bitrix (право CRM на чтение), если робот шлёт только document_id
+    CTWA_FIELD=...        код поля лида с ctwa_clid (UF_CRM_...), его заполняет Edna
+    REQUIRE_CTWA=1|0      1 = без ctwa_clid событие не отправляется (статус skipped_no_ctwa_clid)
+    WA_VERIFY_TOKEN=...   любая случайная строка для подтверждения вебхука WhatsApp в приложении Meta
+    META_APP_SECRET=...   секрет приложения Meta (Настройки -> Основное), для проверки подписи вебхука;
+                          несколько приложений можно перечислить через запятую
+    CTWA_TTL_DAYS=7       сколько дней хранить ctwa_clid (окно атрибуции Meta)
     ROUTES=...            JSON: какой номер клиники -> какой WABA и dataset (см. ниже)
                           необязательное поле token_env в маршруте: имя переменной с отдельным токеном
                           (например "token_env": "META_TOKEN_776"); без него берётся META_TOKEN
@@ -31,9 +37,17 @@ DRY_RUN=1 (по умолчанию): ничего в Meta не отправля�
     через BITRIX_WEBHOOK; event_name и business_phone задаются в адресе робота).
     ctwa_clid      идентификатор клика, если когда-нибудь появится   (необязательно)
     event_time     unix-время в секундах                             (необязательно)
-Номера телефонов не сохраняются и не пишутся в логи.
+
+Вебхук WhatsApp (GET/POST /wa-webhook): приложение Meta, подписанное на WABA, присылает входящие
+сообщения. Если сообщение пришло с рекламы Click-to-WhatsApp, в нём есть referral.ctwa_clid.
+Сервис сохраняет только пару (SHA-256 телефона, WABA) -> ctwa_clid на CTWA_TTL_DAYS дней и
+подставляет его в событие из Bitrix. Тексты сообщений не сохраняются и не логируются.
+Порядок источников ctwa_clid: запрос -> поле лида CTWA_FIELD -> сохранённый из вебхука.
+
+Номера телефонов в открытом виде не сохраняются и не пишутся в логи.
 """
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -55,6 +69,13 @@ ROUTES = json.loads(os.getenv("ROUTES", "{}"))
 # Входящий вебхук Bitrix (Разработчикам -> Другое -> Входящий вебхук, право CRM на чтение).
 # Нужен, когда робот шлёт только document_id без телефона. Вид: https://портал.bitrix24.ru/rest/<user>/<код>/
 BITRIX_WEBHOOK = os.getenv("BITRIX_WEBHOOK", "")
+# Код пользовательского поля лида, куда Edna пишет ctwa_clid (например UF_CRM_1796356834379)
+CTWA_FIELD = os.getenv("CTWA_FIELD", "")
+# REQUIRE_CTWA=1: события без ctwa_clid не отправлять (по хэшу телефона Meta их не сопоставляет)
+REQUIRE_CTWA = os.getenv("REQUIRE_CTWA", "0") == "1"
+WA_VERIFY_TOKEN = os.getenv("WA_VERIFY_TOKEN", "")
+META_APP_SECRETS = [s.strip() for s in os.getenv("META_APP_SECRET", "").split(",") if s.strip()]
+CTWA_TTL = int(float(os.getenv("CTWA_TTL_DAYS", "7")) * 86400)
 
 ALLOWED_EVENTS = {"LeadSubmitted", "QualifiedLead", "Purchase"}
 
@@ -64,6 +85,12 @@ db = sqlite3.connect(os.getenv("DB_PATH", "sent_events.db"), check_same_thread=F
 db.execute(
     "CREATE TABLE IF NOT EXISTS sent (event_id TEXT, mode TEXT, ts INTEGER, PRIMARY KEY (event_id, mode))"
 )
+# ctwa_clid из вебхука WhatsApp: ключ = хэш телефона + WABA, телефон в открытом виде не храним
+db.execute(
+    "CREATE TABLE IF NOT EXISTS ctwa (phone_hash TEXT, waba_id TEXT, ctwa_clid TEXT, source_id TEXT,"
+    " ts INTEGER, PRIMARY KEY (phone_hash, waba_id))"
+)
+db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
 db.commit()
 MODE = "dry" if DRY_RUN else "live"
 
@@ -130,20 +157,63 @@ def bitrix_call(method, **params):
     return r.json().get("result") or {}
 
 
-def fetch_bitrix_phone(kind, entity_id):
-    """Телефон из карточки лида; для сделки берём телефон привязанного контакта."""
-    if not BITRIX_WEBHOOK:
-        raise ValueError("BITRIX_WEBHOOK не задан, а телефон в запросе не пришёл")
-    if kind == "LEAD":
-        item = bitrix_call("crm.lead.get", id=entity_id)
-    else:
-        item = bitrix_call("crm.deal.get", id=entity_id)
-        if item.get("CONTACT_ID"):
-            item = bitrix_call("crm.contact.get", id=item["CONTACT_ID"])
+def first_phone(item):
     phones = item.get("PHONE") or []
-    if not phones:
-        raise ValueError("в карточке нет телефона")
-    return phones[0].get("VALUE", "")
+    return phones[0].get("VALUE", "") if phones else ""
+
+
+def fetch_bitrix_data(kind, entity_id):
+    """(телефон, ctwa_clid) из Bitrix. Для сделки: телефон из контакта (или лида),
+    ctwa_clid из поля сделки, а если там пусто, из исходного лида."""
+    if not BITRIX_WEBHOOK:
+        raise ValueError("BITRIX_WEBHOOK не задан, а данных в запросе нет")
+    if kind == "LEAD":
+        lead = bitrix_call("crm.lead.get", id=entity_id)
+        return first_phone(lead), (lead.get(CTWA_FIELD) if CTWA_FIELD else "") or ""
+    deal = bitrix_call("crm.deal.get", id=entity_id)
+    lead = bitrix_call("crm.lead.get", id=deal["LEAD_ID"]) if deal.get("LEAD_ID") else {}
+    contact = bitrix_call("crm.contact.get", id=deal["CONTACT_ID"]) if deal.get("CONTACT_ID") else {}
+    phone = first_phone(contact) or first_phone(lead)
+    ctwa = ""
+    if CTWA_FIELD:
+        ctwa = deal.get(CTWA_FIELD) or lead.get(CTWA_FIELD) or ""
+    return phone, ctwa
+
+
+def kv_get(k, default=None):
+    row = db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    return row[0] if row else default
+
+
+def kv_set(k, v):
+    db.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (k, str(v)))
+
+
+def store_ctwa(phone, waba_id, ctwa_clid, source_id=""):
+    now = int(time.time())
+    db.execute("INSERT OR REPLACE INTO ctwa VALUES (?, ?, ?, ?, ?)",
+               (hash_phone(phone), waba_id, ctwa_clid, source_id, now))
+    db.execute("DELETE FROM ctwa WHERE ts < ?", (now - CTWA_TTL,))
+
+
+def lookup_ctwa(phone, waba_id):
+    """Последний ctwa_clid этого клиента для этого WABA за окно CTWA_TTL_DAYS."""
+    try:
+        h = hash_phone(phone)
+    except ValueError:
+        return None
+    row = db.execute("SELECT ctwa_clid FROM ctwa WHERE phone_hash=? AND waba_id=? AND ts>=?",
+                     (h, str(waba_id), int(time.time()) - CTWA_TTL)).fetchone()
+    return row[0] if row else None
+
+
+def valid_signature(raw: bytes, header: str) -> bool:
+    """Подпись Meta: X-Hub-Signature-256 = sha256=HMAC(app_secret, тело)."""
+    for secret in META_APP_SECRETS:
+        expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(header or "", expected):
+            return True
+    return False
 
 
 def already_sent(event_id: str) -> bool:
@@ -179,7 +249,53 @@ def build_payload(event_name, event_id, route, event_time, phone_hash=None, ctwa
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok", dry_run=DRY_RUN, routes=len(ROUTES))
+    ctwa_count = db.execute("SELECT COUNT(*) FROM ctwa WHERE ts>=?", (int(time.time()) - CTWA_TTL,)).fetchone()[0]
+    last = kv_get("webhook_last")
+    return jsonify(status="ok", dry_run=DRY_RUN, routes=len(ROUTES),
+                   webhook_messages=int(kv_get("webhook_messages", 0)),
+                   webhook_last=int(last) if last else None,
+                   ctwa_stored=ctwa_count)
+
+
+@app.get("/wa-webhook")
+def wa_verify():
+    """Подтверждение вебхука при настройке в приложении Meta."""
+    if (request.args.get("hub.mode") == "subscribe" and WA_VERIFY_TOKEN
+            and hmac.compare_digest(request.args.get("hub.verify_token", ""), WA_VERIFY_TOKEN)):
+        return request.args.get("hub.challenge", ""), 200
+    return "forbidden", 403
+
+
+@app.post("/wa-webhook")
+def wa_webhook():
+    raw = request.get_data()
+    if not valid_signature(raw, request.headers.get("X-Hub-Signature-256", "")):
+        return "bad signature", 403
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        return "ok", 200
+    now = int(time.time())
+    for entry in body.get("entry") or []:
+        waba_id = str(entry.get("id", ""))
+        for change in entry.get("changes") or []:
+            if change.get("field") != "messages":
+                continue
+            messages = (change.get("value") or {}).get("messages") or []
+            if not messages:
+                continue  # статусы доставки и прочее
+            kv_set("webhook_messages", int(kv_get("webhook_messages", 0)) + len(messages))
+            kv_set("webhook_last", now)
+            for m in messages:
+                ref = m.get("referral") or {}
+                clid = ref.get("ctwa_clid")
+                if clid and m.get("from"):
+                    try:
+                        store_ctwa(m["from"], waba_id, clid, str(ref.get("source_id", "")))
+                    except ValueError:
+                        pass  # не похоже на номер +7 (например, BSUID) — пропускаем
+    db.commit()
+    return "ok", 200  # Meta ждёт быстрый 200, иначе повторяет доставку
 
 
 @app.post("/event")
@@ -214,12 +330,17 @@ def event():
 
     try:
         route = pick_route(body.get("business_phone", ""))
-        phone_hash = None
-        if not ctwa_clid:
-            phone = body.get("phone", "")
-            if not phone and bx:
-                phone = fetch_bitrix_phone(*bx)
-            phone_hash = hash_phone(phone)
+        phone = body.get("phone", "")
+        if bx and not ctwa_clid:
+            bx_phone, bx_ctwa = fetch_bitrix_data(*bx)
+            ctwa_clid = (str(bx_ctwa).strip() or None) if bx_ctwa else None
+            phone = phone or bx_phone
+        if not ctwa_clid and phone:
+            ctwa_clid = lookup_ctwa(phone, route["waba_id"])  # сохранённый из вебхука WhatsApp
+        if REQUIRE_CTWA and not ctwa_clid:
+            # не помечаем как отправленное: если ctwa_clid появится позже, событие уйдёт
+            return jsonify(status="skipped_no_ctwa_clid", event_id=event_id)
+        phone_hash = None if ctwa_clid else hash_phone(phone)
     except ValueError as e:
         return jsonify(error=str(e)), 400
     except requests.RequestException:
