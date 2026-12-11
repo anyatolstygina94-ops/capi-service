@@ -196,15 +196,23 @@ def store_ctwa(phone, waba_id, ctwa_clid, source_id=""):
     db.execute("DELETE FROM ctwa WHERE ts < ?", (now - CTWA_TTL,))
 
 
-def lookup_ctwa(phone, waba_id):
-    """Последний ctwa_clid этого клиента для этого WABA за окно CTWA_TTL_DAYS."""
+def lookup_ctwa(phone):
+    """Последний ctwa_clid этого клиента за окно CTWA_TTL_DAYS по всем WABA.
+    Возвращает (ctwa_clid, waba_id) или None: по WABA потом выбираем маршрут (номер клиники)."""
     try:
         h = hash_phone(phone)
     except ValueError:
         return None
-    row = db.execute("SELECT ctwa_clid FROM ctwa WHERE phone_hash=? AND waba_id=? AND ts>=?",
-                     (h, str(waba_id), int(time.time()) - CTWA_TTL)).fetchone()
-    return row[0] if row else None
+    row = db.execute("SELECT ctwa_clid, waba_id FROM ctwa WHERE phone_hash=? AND ts>=? ORDER BY ts DESC LIMIT 1",
+                     (h, int(time.time()) - CTWA_TTL)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def route_for_waba(waba_id):
+    for r in ROUTES.values():
+        if str(r.get("waba_id")) == str(waba_id):
+            return r
+    return None
 
 
 def valid_signature(raw: bytes, header: str) -> bool:
@@ -329,17 +337,28 @@ def event():
         return jsonify(status="skipped_duplicate", event_id=event_id)
 
     try:
-        route = pick_route(body.get("business_phone", ""))
+        route, route_err = None, None
+        try:
+            route = pick_route(body.get("business_phone", ""))
+        except ValueError as e:
+            route_err = e  # номер клиники может определиться ниже по WABA из вебхука
         phone = body.get("phone", "")
         if bx and not ctwa_clid:
             bx_phone, bx_ctwa = fetch_bitrix_data(*bx)
             ctwa_clid = (str(bx_ctwa).strip() or None) if bx_ctwa else None
             phone = phone or bx_phone
         if not ctwa_clid and phone:
-            ctwa_clid = lookup_ctwa(phone, route["waba_id"])  # сохранённый из вебхука WhatsApp
+            found = lookup_ctwa(phone)  # сохранённый из вебхука WhatsApp
+            if found:
+                ctwa_clid = found[0]
+                # маршрут берём по WABA, куда реально написал клиент (701 или 776),
+                # даже если в адресе робота указан другой номер
+                route = route_for_waba(found[1]) or route
         if REQUIRE_CTWA and not ctwa_clid:
             # не помечаем как отправленное: если ctwa_clid появится позже, событие уйдёт
             return jsonify(status="skipped_no_ctwa_clid", event_id=event_id)
+        if route is None:
+            raise route_err or ValueError("не удалось определить номер клиники")
         phone_hash = None if ctwa_clid else hash_phone(phone)
     except ValueError as e:
         return jsonify(error=str(e)), 400
