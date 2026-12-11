@@ -49,15 +49,19 @@ DRY_RUN=1 (по умолчанию): ничего в Meta не отправля�
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import sqlite3
 import time
 
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 
 app = Flask(__name__)
+# Лог в stderr (без буферизации), чтобы строки были видны в логах Coolify. Телефоны не пишем.
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("capi")
 
 DRY_RUN = os.getenv("DRY_RUN", "1") == "1"
 META_TOKEN = os.getenv("META_TOKEN", "")
@@ -91,6 +95,9 @@ db.execute(
     " ts INTEGER, PRIMARY KEY (phone_hash, waba_id))"
 )
 db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+# журнал последних событий для /recent (без телефонов)
+db.execute("CREATE TABLE IF NOT EXISTS event_log (ts INTEGER, event_id TEXT, status TEXT, http INTEGER,"
+           " dataset TEXT, ctwa INTEGER, detail TEXT)")
 db.commit()
 MODE = "dry" if DRY_RUN else "live"
 
@@ -224,6 +231,20 @@ def valid_signature(raw: bytes, header: str) -> bool:
     return False
 
 
+def record(event_id, status, http, dataset, ctwa, detail=""):
+    db.execute("INSERT INTO event_log VALUES (?, ?, ?, ?, ?, ?, ?)",
+               (int(time.time()), event_id, status, http, dataset, 1 if ctwa else 0, detail[:300]))
+    db.execute("DELETE FROM event_log WHERE rowid NOT IN (SELECT rowid FROM event_log ORDER BY rowid DESC LIMIT 1000)")
+    db.commit()
+    log.info("event %s status=%s http=%s dataset=%s ctwa=%s %s", event_id, status, http, dataset,
+             "yes" if ctwa else "no", detail[:300])
+
+
+def key_ok():
+    given = request.headers.get("X-Service-Key") or request.args.get("key", "")
+    return not SERVICE_KEY or hmac.compare_digest(given, SERVICE_KEY)
+
+
 def already_sent(event_id: str) -> bool:
     return db.execute("SELECT 1 FROM sent WHERE event_id=? AND mode=?", (event_id, MODE)).fetchone() is not None
 
@@ -294,6 +315,8 @@ def wa_webhook():
                 continue  # статусы доставки и прочее
             kv_set("webhook_messages", int(kv_get("webhook_messages", 0)) + len(messages))
             kv_set("webhook_last", now)
+            log.info("wa-webhook waba=%s messages=%d with_ctwa=%d", waba_id, len(messages),
+                     sum(1 for m in messages if (m.get("referral") or {}).get("ctwa_clid")))
             for m in messages:
                 ref = m.get("referral") or {}
                 clid = ref.get("ctwa_clid")
@@ -306,12 +329,37 @@ def wa_webhook():
     return "ok", 200  # Meta ждёт быстрый 200, иначе повторяет доставку
 
 
+@app.get("/recent")
+def recent():
+    """Последние 50 событий: время, event_id, статус, dataset, был ли ctwa_clid. Нужен ключ ?key=."""
+    if not key_ok():
+        return jsonify(error="forbidden"), 403
+    rows = db.execute("SELECT ts, event_id, status, http, dataset, ctwa, detail FROM event_log"
+                      " ORDER BY rowid DESC LIMIT 50").fetchall()
+    return jsonify(events=[{
+        "time": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts + 5 * 3600)),  # время Алматы
+        "event_id": eid, "status": st, "http": http, "dataset": ds, "ctwa": bool(ct), "detail": dt,
+    } for ts, eid, st, http, ds, ct, dt in rows])
+
+
 @app.post("/event")
 def event():
+    g.event_id, g.dataset, g.ctwa = None, None, False
+    result = handle_event()
+    resp, code = result if isinstance(result, tuple) else (result, 200)
+    data = resp.get_json(silent=True) or {}
+    status = data.get("status") or "error"
+    detail = data.get("error") or ""
+    if status == "meta_error":
+        detail = json.dumps((data.get("meta_response") or {}).get("error", {}), ensure_ascii=False)
+    record(g.event_id or "-", status, code, g.dataset, g.ctwa, detail)
+    return result
+
+
+def handle_event():
     # Bitrix-роботы часто шлют форму (а не JSON) и не умеют свои заголовки,
     # поэтому ключ принимаем в заголовке X-Service-Key ИЛИ в параметре ?key=
-    given = request.headers.get("X-Service-Key") or request.args.get("key", "")
-    if SERVICE_KEY and given != SERVICE_KEY:
+    if not key_ok():
         return jsonify(error="forbidden"), 403
 
     body = request.get_json(force=True, silent=True)
@@ -333,6 +381,7 @@ def event():
         return jsonify(error="нужен entity_id (id лида или сделки) или document_id от робота Bitrix"), 400
 
     event_id = f"{entity_id}_{event_name}"
+    g.event_id = event_id
     if already_sent(event_id):
         return jsonify(status="skipped_duplicate", event_id=event_id)
 
@@ -354,6 +403,8 @@ def event():
                 # маршрут берём по WABA, куда реально написал клиент (701 или 776),
                 # даже если в адресе робота указан другой номер
                 route = route_for_waba(found[1]) or route
+        if route:
+            g.dataset = route.get("dataset_id")
         if REQUIRE_CTWA and not ctwa_clid:
             # не помечаем как отправленное: если ctwa_clid появится позже, событие уйдёт
             return jsonify(status="skipped_no_ctwa_clid", event_id=event_id)
@@ -365,6 +416,7 @@ def event():
     except requests.RequestException:
         return jsonify(error="не удалось получить карточку из Bitrix"), 502
 
+    g.dataset, g.ctwa = route.get("dataset_id"), bool(ctwa_clid)
     event_time = int(body.get("event_time") or time.time())
     payload = build_payload(event_name, event_id, route, event_time, phone_hash, ctwa_clid)
 
